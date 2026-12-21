@@ -1,6 +1,4 @@
 #!/usr/bin/env bash
-# Integrates BakaSU, SUSFS (gki-android14-6.1), and Droidspaces-OSS
-# (kABI-safe SYSVIPC patch + defconfig fragments) into a synced AOSP GKI tree.
 set -euo pipefail
 
 KERNEL_DIR="${KERNEL_DIR:?KERNEL_DIR must be set (path to synced repo root)}"
@@ -47,11 +45,16 @@ if [ ! -d "$KERNEL_DIR/BakaSU/kernel" ]; then
   echo "ERROR: $KERNEL_DIR/BakaSU/kernel directory not found" >&2
   exit 1
 fi
+if [ ! -d "$KERNEL_DIR/BakaSU/uapi" ]; then
+  echo "ERROR: $KERNEL_DIR/BakaSU/uapi directory not found" >&2
+  exit 1
+fi
 
-# Copy directly into common/drivers/kernelsu to avoid cross-boundary Bazel sandbox symlinks
+# Match BakaSU root layout (kernel/ + uapi/) inside common/drivers/kernelsu
+# to avoid cross-boundary Bazel sandbox symlinks and missing uapi headers.
 cp -a "$KERNEL_DIR/BakaSU/kernel" "$COMMON_DIR/drivers/kernelsu"
+cp -a "$KERNEL_DIR/BakaSU/uapi" "$COMMON_DIR/drivers/kernelsu/uapi"
 
-# Stamp version/tag fallbacks if Kbuild uses KernelSU-style fallback variables
 KSU_COUNT="$(git -C "$KERNEL_DIR/BakaSU" rev-list --count HEAD 2>/dev/null || echo 3600)"
 KSU_VER=$((30000 + KSU_COUNT))
 KSU_TAG="$(git -C "$KERNEL_DIR/BakaSU" describe --tags --abbrev=0 2>/dev/null || echo v4.0.0)"
@@ -59,7 +62,6 @@ if [ -f "$COMMON_DIR/drivers/kernelsu/Kbuild" ]; then
   sed -i "s/^KSU_VERSION_FALLBACK := .*/KSU_VERSION_FALLBACK := ${KSU_VER}/" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
   sed -i "s/^KSU_VERSION_TAG_FALLBACK := .*/KSU_VERSION_TAG_FALLBACK := ${KSU_TAG}/" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
 
-  # Bypass BakaSU submodule check for non-git/copied Bazel builds and point KSU_SRC in-tree
   KBUILD_PATH="$COMMON_DIR/drivers/kernelsu/Kbuild" python3 - <<'PYEOF'
 import os
 from pathlib import Path
@@ -68,37 +70,40 @@ import re
 kbuild = Path(os.environ["KBUILD_PATH"])
 text = kbuild.read_text()
 
-# Point KSU_SRC to current Kbuild directory if unset/submodule-based
-if "KSU_SRC" in text:
-    text = re.sub(
-        r'(?m)^KSU_SRC\s*:=.*$',
-        'KSU_SRC := $(srctree)/$(src)',
-        text,
-    )
+# Point KSU_SRC and KSU_ROOT in-tree
+text = re.sub(r'(?m)^KSU_SRC\s*:=.*$', 'KSU_SRC := $(srctree)/$(src)', text)
+text = re.sub(r'(?m)^KSU_ROOT\s*:=.*$', 'KSU_ROOT := $(srctree)/$(src)', text)
 
-# Neutralize $(error ...) guards tied to git submodule checks
+# Remove submodule/error blocks so copied Kleaf builds are not aborted
 lines = text.splitlines(keepends=True)
-out = []
-i = 0
-while i < len(lines):
-    line = lines[i]
+filtered = []
+skip_depth = 0
+for line in lines:
+    if skip_depth > 0:
+        skip_depth += line.count("(") - line.count(")")
+        if skip_depth <= 0:
+            skip_depth = 0
+        continue
+    if re.search(r'\$\(error\b[^\n]*(?:submodule|BakaSU|git)', line, re.I):
+        skip_depth = line.count("(") - line.count(")")
+        if skip_depth < 0:
+            skip_depth = 0
+        continue
     if "You should use BakaSU as a git submodule" in line or "Can't find BakaSU git submodule" in line:
-        while i < len(lines) and "$(error" not in lines[i] and i > 0:
-            i -= 1
-            out.pop()
-        while i < len(lines):
-            cur = lines[i]
-            i += 1
-            if ")" in cur:
-                break
         continue
-    if re.match(r'^\s*\$\(error\b.*submodule.*$', line, re.I):
-        i += 1
-        continue
-    out.append(line)
-    i += 1
+    filtered.append(line)
 
-kbuild.write_text("".join(out))
+text = "".join(filtered)
+
+# Ensure #include "uapi/..." resolves from drivers/kernelsu in both srctree and objtree
+for flag in (
+    'ccflags-y += -I$(srctree)/$(src)',
+    'ccflags-y += -I$(obj)',
+):
+    if flag not in text:
+        text = flag + "\n" + text
+
+kbuild.write_text(text)
 PYEOF
 fi
 
@@ -123,7 +128,6 @@ if [ "$ENABLE_SUSFS" = "true" ]; then
     cd "$COMMON_DIR"
     patch -p1 --forward --batch --fuzz=3 < "$KERNEL_DIR/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch" || true
 
-    # Heal known #include context drift on older 6.1 monthly branches
     if [ -f fs/namespace.c.rej ]; then
       python3 - <<'PYEOF'
 from pathlib import Path
@@ -214,7 +218,6 @@ echo "=== 4. Disable MODULE_SIG_PROTECT & Clean LOCALVERSION ==="
   fi
 } >> "$FRAGMENT"
 
-# Prevent -dirty / -maybe-dirty suffixes in uname -r
 if [ -f "$COMMON_DIR/scripts/setlocalversion" ]; then
   sed -i 's/-maybe-dirty//g; s/ -dirty//g; s/-dirty//g' "$COMMON_DIR/scripts/setlocalversion"
 fi
@@ -222,7 +225,6 @@ if [ -f "$KERNEL_DIR/build/kernel/kleaf/impl/stamp.bzl" ]; then
   sed -i 's/-maybe-dirty//g' "$KERNEL_DIR/build/kernel/kleaf/impl/stamp.bzl"
 fi
 
-# Stamp real kernel commit timestamp so uname -v does not show Jan 1 1970
 if [ -f "$COMMON_DIR/build.config.gki.aarch64" ]; then
   COMMIT_EPOCH="$(git -C "$COMMON_DIR" log -1 --format=%ct 2>/dev/null || date +%s)"
   COMMIT_DATE="$(TZ=UTC date -d "@${COMMIT_EPOCH}" '+%a %b %e %H:%M:%S UTC %Y' 2>/dev/null || date -u)"
