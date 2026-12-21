@@ -1,11 +1,13 @@
 #!/usr/bin/env bash
-# Integrates KernelSU-Next, SUSFS (gki-android14-6.1), and Droidspaces-OSS
+# Integrates BakaSU, SUSFS (gki-android14-6.1), and Droidspaces-OSS
 # (kABI-safe SYSVIPC patch + defconfig fragments) into a synced AOSP GKI tree.
 set -euo pipefail
 
 KERNEL_DIR="${KERNEL_DIR:?KERNEL_DIR must be set (path to synced repo root)}"
 REPO_DIR="${REPO_DIR:?REPO_DIR must be set (path to muyu-gki-kernel repo)}"
-ENABLE_SUSFS="${ENABLE_SUSFS:-true}"
+BAKASU_REPO="${BAKASU_REPO:-https://github.com/Baka-SU/BakaSU.git}"
+BAKASU_REF="${BAKASU_REF:-}"
+ENABLE_SUSFS="${ENABLE_SUSFS:-false}"
 ENABLE_DROIDSPACES="${ENABLE_DROIDSPACES:-true}"
 DROIDSPACES_KABI_SLOTS="${DROIDSPACES_KABI_SLOTS:-6_7_8}"
 LOCALVERSION_SUFFIX="${LOCALVERSION_SUFFIX:-}"
@@ -33,28 +35,31 @@ append_fragment() {
   grep -E '^(CONFIG_[A-Z0-9_]+=(y|m|n|"[^"]*")|# CONFIG_[A-Z0-9_]+ is not set)$' "$src" >> "$FRAGMENT"
 }
 
-echo "=== 1. Integrate KernelSU-Next ==="
-if [ "$ENABLE_SUSFS" = "true" ]; then
-  KSU_REPO="https://github.com/pershoot/KernelSU-Next.git"
-  KSU_BRANCH="dev-susfs"
+echo "=== 1. Integrate BakaSU ==="
+rm -rf "$KERNEL_DIR/BakaSU" "$COMMON_DIR/drivers/kernelsu"
+if [ -n "$BAKASU_REF" ]; then
+  retry git clone --depth=1 -b "$BAKASU_REF" "$BAKASU_REPO" "$KERNEL_DIR/BakaSU"
 else
-  KSU_REPO="https://github.com/KernelSU-Next/KernelSU-Next.git"
-  KSU_BRANCH="dev"
+  retry git clone --depth=1 "$BAKASU_REPO" "$KERNEL_DIR/BakaSU"
 fi
 
-rm -rf "$KERNEL_DIR/KernelSU-Next" "$COMMON_DIR/drivers/kernelsu"
-retry git clone -b "$KSU_BRANCH" "$KSU_REPO" "$KERNEL_DIR/KernelSU-Next"
+if [ ! -d "$KERNEL_DIR/BakaSU/kernel" ]; then
+  echo "ERROR: $KERNEL_DIR/BakaSU/kernel directory not found" >&2
+  exit 1
+fi
 
-# Stamp real KSU version/tag into Kbuild fallbacks because Bazel's sandbox strips .git
-KSU_COUNT="$(git -C "$KERNEL_DIR/KernelSU-Next" rev-list --count HEAD 2>/dev/null || echo 3600)"
+# Copy directly into common/drivers/kernelsu to avoid cross-boundary Bazel sandbox symlinks
+cp -a "$KERNEL_DIR/BakaSU/kernel" "$COMMON_DIR/drivers/kernelsu"
+
+# Stamp version/tag fallbacks if Kbuild uses KernelSU-style fallback variables
+KSU_COUNT="$(git -C "$KERNEL_DIR/BakaSU" rev-list --count HEAD 2>/dev/null || echo 3600)"
 KSU_VER=$((30000 + KSU_COUNT))
-KSU_TAG="$(git -C "$KERNEL_DIR/KernelSU-Next" describe --tags --abbrev=0 2>/dev/null || echo v3.0.0)"
-echo "[*] Stamping KernelSU-Next version=${KSU_VER} tag=${KSU_TAG} into Kbuild"
-sed -i "s/^KSU_VERSION_FALLBACK := .*/KSU_VERSION_FALLBACK := ${KSU_VER}/" "$KERNEL_DIR/KernelSU-Next/kernel/Kbuild"
-sed -i "s/^KSU_VERSION_TAG_FALLBACK := .*/KSU_VERSION_TAG_FALLBACK := ${KSU_TAG}/" "$KERNEL_DIR/KernelSU-Next/kernel/Kbuild"
+KSU_TAG="$(git -C "$KERNEL_DIR/BakaSU" describe --tags --abbrev=0 2>/dev/null || echo v4.0.0)"
+if [ -f "$COMMON_DIR/drivers/kernelsu/Kbuild" ]; then
+  sed -i "s/^KSU_VERSION_FALLBACK := .*/KSU_VERSION_FALLBACK := ${KSU_VER}/" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
+  sed -i "s/^KSU_VERSION_TAG_FALLBACK := .*/KSU_VERSION_TAG_FALLBACK := ${KSU_TAG}/" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
+fi
 
-# Wire KernelSU-Next into common/drivers
-ln -sf ../../KernelSU-Next/kernel "$COMMON_DIR/drivers/kernelsu"
 if ! grep -q 'drivers/kernelsu/Kconfig' "$COMMON_DIR/drivers/Kconfig"; then
   sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' "$COMMON_DIR/drivers/Kconfig"
 fi
@@ -76,7 +81,7 @@ if [ "$ENABLE_SUSFS" = "true" ]; then
     cd "$COMMON_DIR"
     patch -p1 --forward --batch --fuzz=3 < "$KERNEL_DIR/susfs4ksu/kernel_patches/50_add_susfs_in_gki-android14-6.1.patch" || true
 
-    # Heal known #include context drift on older 6.1 monthly branches (e.g. 2025-06 / 2025-01)
+    # Heal known #include context drift on older 6.1 monthly branches
     if [ -f fs/namespace.c.rej ]; then
       python3 - <<'PYEOF'
 from pathlib import Path

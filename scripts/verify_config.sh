@@ -5,7 +5,7 @@ set -euo pipefail
 
 KERNEL_DIR="${KERNEL_DIR:?KERNEL_DIR must be set}"
 REPO_DIR="${REPO_DIR:?REPO_DIR must be set}"
-ENABLE_SUSFS="${ENABLE_SUSFS:-true}"
+ENABLE_SUSFS="${ENABLE_SUSFS:-false}"
 ENABLE_DROIDSPACES="${ENABLE_DROIDSPACES:-true}"
 
 IMAGE="$KERNEL_DIR/bazel-bin/common/kernel_aarch64/Image"
@@ -31,9 +31,15 @@ check_fragment() {
   local missing=0
   while IFS= read -r line; do
     case "$line" in
-      CONFIG_*=y)
+      CONFIG_*=y|CONFIG_*=m)
         if ! grep -Fxq "$line" "$CONFIG_FILE"; then
           echo "ERROR: Missing expected config in final .config: $line" >&2
+          missing=1
+        fi
+        ;;
+      "# CONFIG_"*" is not set")
+        if ! grep -Fxq "$line" "$CONFIG_FILE"; then
+          echo "ERROR: Expected disabled config not honored in final .config: $line" >&2
           missing=1
         fi
         ;;
@@ -54,6 +60,20 @@ fi
 
 if [ "$ENABLE_DROIDSPACES" = "true" ]; then
   check_fragment "$REPO_DIR/configs/droidspaces.fragment" || FAIL=1
+  echo "=== Droidspaces Networking Check ==="
+  for opt in \
+    CONFIG_NETFILTER_XT_MATCH_ADDRTYPE=y \
+    CONFIG_IP6_NF_NAT=y \
+    CONFIG_IP6_NF_TARGET_MASQUERADE=y \
+    CONFIG_MACVLAN=y \
+    CONFIG_IP_SET=y; do
+    if grep -Fxq "$opt" "$CONFIG_FILE"; then
+      echo "[OK] $opt"
+    else
+      echo "[MISSING] $opt" >&2
+      FAIL=1
+    fi
+  done
 fi
 
 # kABI safety guard: ensure ABI-breaking cgroup/sched options stayed OFF

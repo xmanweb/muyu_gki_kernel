@@ -1,4 +1,4 @@
-name: Build android14-6.1 GKI Kernel (muyu)
+name: Build android14-6.1 GKI Kernel (muyu - BakaSU)
 
 on:
   workflow_dispatch:
@@ -12,11 +12,21 @@ on:
           - "2025-01"
           - "2025-06"
           - "2025-09"
+      bakasu_repo:
+        description: "BakaSU repository URL"
+        type: string
+        required: true
+        default: "https://github.com/Baka-SU/BakaSU.git"
+      bakasu_ref:
+        description: "BakaSU branch or tag (leave empty for default branch)"
+        type: string
+        required: false
+        default: ""
       enable_susfs:
-        description: "Include SUSFS (simonpunk/susfs4ksu gki-android14-6.1)"
+        description: "Include SUSFS (simonpunk/susfs4ksu gki-android14-6.1) — recommend false for first baseline build"
         type: boolean
         required: true
-        default: true
+        default: false
       enable_droidspaces:
         description: "Include Droidspaces-OSS kABI patch & container configs"
         type: boolean
@@ -39,7 +49,7 @@ on:
 
 jobs:
   build-gki:
-    name: "android14-6.1-${{ inputs.os_patch_level }} (KSU-Next${{ inputs.enable_susfs && '+SUSFS' || '' }}${{ inputs.enable_droidspaces && '+Droidspaces' || '' }})"
+    name: "android14-6.1-${{ inputs.os_patch_level }} (BakaSU${{ inputs.enable_susfs && '+SUSFS' || '' }}${{ inputs.enable_droidspaces && '+Droidspaces' || '' }})"
     runs-on: ubuntu-latest
     timeout-minutes: 120
 
@@ -120,10 +130,12 @@ jobs:
             sleep $((attempt * 15))
           done
 
-      - name: Apply KernelSU-Next, SUSFS, and Droidspaces patches
+      - name: Apply BakaSU, SUSFS, and Droidspaces patches
         env:
           KERNEL_DIR: ${{ github.workspace }}/kernel
           REPO_DIR: ${{ github.workspace }}
+          BAKASU_REPO: ${{ inputs.bakasu_repo }}
+          BAKASU_REF: ${{ inputs.bakasu_ref }}
           ENABLE_SUSFS: ${{ inputs.enable_susfs }}
           ENABLE_DROIDSPACES: ${{ inputs.enable_droidspaces }}
           DROIDSPACES_KABI_SLOTS: ${{ inputs.droidspaces_kabi_slots }}
@@ -149,20 +161,28 @@ jobs:
           ENABLE_DROIDSPACES: ${{ inputs.enable_droidspaces }}
         run: ./scripts/verify_config.sh
 
-      - name: Package AnyKernel3 zip and raw Images
+      - name: Package AnyKernel3 zip, raw Images, and verification artifacts
         id: package
         run: |
           set -euo pipefail
           OUT_DIR="$GITHUB_WORKSPACE/out"
           mkdir -p "$OUT_DIR"
 
-          IMAGE="$GITHUB_WORKSPACE/kernel/bazel-bin/common/kernel_aarch64/Image"
+          BAZEL_OUT="$GITHUB_WORKSPACE/kernel/bazel-bin/common/kernel_aarch64"
+          IMAGE="$BAZEL_OUT/Image"
           cp "$IMAGE" "$OUT_DIR/Image"
           lz4 -B6 --content-size -c "$IMAGE" > "$OUT_DIR/Image.lz4"
 
+          # Collect config & symbol metadata for offline CRC verification
+          CONFIG_FILE="$GITHUB_WORKSPACE/kernel/bazel-bin/common/kernel_aarch64_config/out_dir/.config"
+          [ -f "$CONFIG_FILE" ] || CONFIG_FILE="$(find "$GITHUB_WORKSPACE/kernel/bazel-bin/common" -maxdepth 4 -name '.config' -type f 2>/dev/null | head -n1 || true)"
+          [ -n "${CONFIG_FILE:-}" ] && [ -f "$CONFIG_FILE" ] && cp "$CONFIG_FILE" "$OUT_DIR/kernel.config" || true
+          [ -f "$BAZEL_OUT/Module.symvers" ] && cp "$BAZEL_OUT/Module.symvers" "$OUT_DIR/Module.symvers" || true
+          [ -f "$BAZEL_OUT/System.map" ] && cp "$BAZEL_OUT/System.map" "$OUT_DIR/System.map" || true
+
           KVER="$(strings "$IMAGE" | grep -m1 'Linux version ' | awk '{print $3}' || echo "6.1-android14-${{ inputs.os_patch_level }}")"
           DATE_STR="$(date +%d%m%Y)"
-          FEATURES="KSUN"
+          FEATURES="BakaSU"
           [ "${{ inputs.enable_susfs }}" = "true" ] && FEATURES="${FEATURES}-SUSFS"
           [ "${{ inputs.enable_droidspaces }}" = "true" ] && FEATURES="${FEATURES}-Droidspaces-${{ inputs.droidspaces_kabi_slots }}"
           ZIP_NAME="AnyKernel3-${KVER}-${FEATURES}_${DATE_STR}00.zip"
@@ -174,7 +194,7 @@ jobs:
           cat > anykernel.sh <<'AK3EOF'
           ### AnyKernel3 Ramdisk Mod Script
           properties() { '
-          kernel.string=Xiaomi Pad 7 Pro (muyu) GKI Kernel (KSU-Next + SUSFS + Droidspaces)
+          kernel.string=Xiaomi Pad 7 Pro (muyu) GKI Kernel (BakaSU + SUSFS + Droidspaces)
           do.devicecheck=0
           do.modules=0
           do.systemless=1
@@ -210,4 +230,7 @@ jobs:
             out/AnyKernel3-*.zip
             out/Image
             out/Image.lz4
+            out/kernel.config
+            out/Module.symvers
+            out/System.map
           retention-days: 30
