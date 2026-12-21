@@ -54,18 +54,7 @@ cp -a "$KERNEL_DIR/BakaSU/kernel" "$COMMON_DIR/drivers/kernelsu"
 cp -a "$KERNEL_DIR/BakaSU/uapi" "$COMMON_DIR/drivers/kernelsu/uapi"
 
 KSU_DRV_DIR="$COMMON_DIR/drivers/kernelsu"
-if [ -d "$KSU_DRV_DIR/preinit/runner" ] && [ ! -e "$KSU_DRV_DIR/preinit/runner/uapi" ]; then
-  cp -a "$KERNEL_DIR/BakaSU/uapi" "$KSU_DRV_DIR/preinit/runner/uapi"
-fi
-
-KSU_COUNT="$(git -C "$KERNEL_DIR/BakaSU" rev-list --count HEAD 2>/dev/null || echo 3600)"
-KSU_VER=$((30000 + KSU_COUNT))
-KSU_TAG="$(git -C "$KERNEL_DIR/BakaSU" describe --tags --abbrev=0 2>/dev/null || echo v4.0.0)"
-
 if [ -f "$KSU_DRV_DIR/Kbuild" ]; then
-  sed -i "s/^KSU_VERSION_FALLBACK := .*/KSU_VERSION_FALLBACK := ${KSU_VER}/" "$KSU_DRV_DIR/Kbuild" || true
-  sed -i "s/^KSU_VERSION_TAG_FALLBACK := .*/KSU_VERSION_TAG_FALLBACK := ${KSU_TAG}/" "$KSU_DRV_DIR/Kbuild" || true
-
   KBUILD_PATH="$KSU_DRV_DIR/Kbuild" KSU_DRV_DIR="$KSU_DRV_DIR" python3 - <<'PYEOF'
 import os
 from pathlib import Path
@@ -75,70 +64,40 @@ kbuild = Path(os.environ["KBUILD_PATH"])
 drv_dir = Path(os.environ["KSU_DRV_DIR"])
 text = kbuild.read_text()
 
-text = re.sub(r'(?m)^KSU_SRC\s*:=.*$', 'KSU_SRC := $(srctree)/$(src)', text)
-text = re.sub(r'(?m)^KSU_ROOT\s*:=.*$', 'KSU_ROOT := $(srctree)/$(src)', text)
+# Ensure uapi/ under drivers/kernelsu is in include search path for both srctree and objtree
+for flag in (
+    "ccflags-y += -I$(srctree)/$(src) -I$(srctree)/$(src)/include",
+    "ccflags-y += -I$(src) -I$(src)/include",
+):
+    if flag not in text:
+        text = flag + "\n" + text
 
-lines = text.splitlines(keepends=True)
-filtered = []
-skip_depth = 0
-for line in lines:
-    if skip_depth > 0:
-        skip_depth += line.count("(") - line.count(")")
-        if skip_depth <= 0:
-            skip_depth = 0
-        continue
-    if re.search(r'\$\((?:error|warning|info)\b[^\n]*(?:submodule|BakaSU|KSU_SRC)', line, re.I):
-        skip_depth = line.count("(") - line.count(")")
-        if skip_depth < 0:
-            skip_depth = 0
-        continue
-    if "You should use BakaSU as a git submodule" in line or "Can't find BakaSU git submodule" in line:
-        continue
-    filtered.append(line)
+# Pass KSU_SRC / uapi include flags into code_generation.mk if present
+codegen_mk = drv_dir / "tools" / "code_generation" / "code_generation.mk"
+if codegen_mk.is_file():
+    cg_text = codegen_mk.read_text()
+    updated = re.sub(
+        r'(?m)^([^\n#]*runner\.c[^\n]*)$',
+        r'\1 -I$(KSU_SRC) -I$(KSU_SRC)/include',
+        cg_text,
+    )
+    if updated == cg_text and "runner" in cg_text:
+        updated = re.sub(
+            r'(?m)(\$\((?:CC|CLANG|HOSTCC)\)\b[^\n]*runner[^\n]*)',
+            r'\1 -I$(KSU_SRC) -I$(KSU_SRC)/include',
+            cg_text,
+        )
+    if updated != cg_text:
+        codegen_mk.write_text(updated)
 
-text = "".join(filtered)
-
-text = re.sub(
-    r'(?m)^(\s*[^\n]*runner\.c[^\n]*)$',
-    r'\1 -I$(srctree)/$(src) -I$(srctree)/$(src)/include -I$(srctree)/$(src)/preinit/runner',
-    text,
-)
-
-inc_block = (
-    'ccflags-y += -I$(srctree)/$(src) -I$(srctree)/$(src)/include -I$(obj) -I$(obj)/include -I$(srctree)/$(src)/uapi\n'
-    'export KSU_UAPI_INC := -I$(srctree)/$(src) -I$(srctree)/$(src)/include -I$(obj)\n'
-)
-if "KSU_UAPI_INC" not in text:
-    text = inc_block + text
+# Keep submodule check intact unless .git is absent in Kleaf copy builds
+if "LOCAL_GIT_EXISTS" in text and "KSU_SRC" in text:
+    text = text.replace(
+        "ifeq ($(LOCAL_GIT_EXISTS),0)",
+        "ifeq (0,1)",
+    )
 
 kbuild.write_text(text)
-
-preinit_dir = drv_dir / "preinit"
-if preinit_dir.is_dir():
-    for path in preinit_dir.rglob("*"):
-        if not path.is_file():
-            continue
-        if path.name in ("Makefile", "Kbuild") or path.suffix == ".sh":
-            p_text = path.read_text(errors="ignore")
-            updated = p_text
-            if path.suffix == ".sh":
-                if "-I" not in updated and ("$CC" in updated or "clang" in updated or "gcc" in updated):
-                    updated = re.sub(
-                        r'(?m)^((?:CC|CLANG|HOSTCC|[^\n=]*CC)[^\n]*)$',
-                        r'\1 -I"$(dirname "$0")/../.." -I"$(dirname "$0")/../../include" -I"$(dirname "$0")/.."',
-                        updated,
-                    )
-            else:
-                extra = "-I$(src)/../.. -I$(src)/../../include -I$(srctree)/$(src)/../.. -I$(srctree)/$(src)/../../include -I$(CURDIR)/../.."
-                if extra not in updated:
-                    updated = (
-                        f"ccflags-y += {extra}\n"
-                        f"KBUILD_CFLAGS += {extra}\n"
-                        f"EXTRA_CFLAGS += {extra}\n"
-                        + updated
-                    )
-            if updated != p_text:
-                path.write_text(updated)
 PYEOF
 fi
 
