@@ -45,7 +45,7 @@ on:
         description: "Optional LOCALVERSION suffix (leave blank for clean stock-looking uname)"
         type: string
         required: false
-        default: ""
+        default: "-g408e3659be33-mi"
 
 jobs:
   build-gki:
