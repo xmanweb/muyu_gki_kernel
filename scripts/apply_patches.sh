@@ -60,11 +60,12 @@ if [ -f "$COMMON_DIR/drivers/kernelsu/Kbuild" ]; then
   sed -i "s/^KSU_VERSION_TAG_FALLBACK := .*/KSU_VERSION_TAG_FALLBACK := ${KSU_TAG}/" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
 
   # Bypass BakaSU submodule check for non-git/copied Bazel builds and point KSU_SRC in-tree
-  python3 - <<'PYEOF'
+  KBUILD_PATH="$COMMON_DIR/drivers/kernelsu/Kbuild" python3 - <<'PYEOF'
+import os
 from pathlib import Path
 import re
 
-kbuild = Path(r"""$COMMON_DIR/drivers/kernelsu/Kbuild""")
+kbuild = Path(os.environ["KBUILD_PATH"])
 text = kbuild.read_text()
 
 # Point KSU_SRC to current Kbuild directory if unset/submodule-based
@@ -82,14 +83,13 @@ i = 0
 while i < len(lines):
     line = lines[i]
     if "You should use BakaSU as a git submodule" in line or "Can't find BakaSU git submodule" in line:
-        # Skip surrounding $(error ...) block if present
         while i < len(lines) and "$(error" not in lines[i] and i > 0:
             i -= 1
             out.pop()
         while i < len(lines):
             cur = lines[i]
             i += 1
-            if ")" in cur and ("error" in cur or i > 1):
+            if ")" in cur:
                 break
         continue
     if re.match(r'^\s*\$\(error\b.*submodule.*$', line, re.I):
@@ -109,7 +109,6 @@ if ! grep -q 'CONFIG_KSU' "$COMMON_DIR/drivers/Makefile"; then
   echo 'obj-$(CONFIG_KSU) += kernelsu/' >> "$COMMON_DIR/drivers/Makefile"
 fi
 echo "CONFIG_KSU=y" >> "$FRAGMENT"
-
 
 if [ "$ENABLE_SUSFS" = "true" ]; then
   echo "=== 2. Apply SUSFS (gki-android14-6.1) ==="
@@ -235,3 +234,4 @@ fi
 
 echo "=== Final muyu_defconfig.fragment ==="
 cat "$FRAGMENT"
+```[cite: 3]
