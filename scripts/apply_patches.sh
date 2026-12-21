@@ -58,12 +58,12 @@ if [ -f "$KSU_DRV_DIR/Kbuild" ]; then
   KBUILD_PATH="$KSU_DRV_DIR/Kbuild" KSU_DRV_DIR="$KSU_DRV_DIR" python3 - <<'PYEOF'
 import os
 from pathlib import Path
+import re
 
 kbuild = Path(os.environ["KBUILD_PATH"])
 drv_dir = Path(os.environ["KSU_DRV_DIR"])
 text = kbuild.read_text()
 
-# Ensure kernel objects resolve #include "ksu.h" and #include "uapi/..."
 for flag in (
     "ccflags-y += -I$(srctree)/$(src) -I$(srctree)/$(src)/include",
     "ccflags-y += -I$(src) -I$(src)/include",
@@ -71,33 +71,44 @@ for flag in (
     if flag not in text:
         text = flag + "\n" + text
 
-# Bypass submodule check for non-git/copied Kleaf builds
 if "LOCAL_GIT_EXISTS" in text and "KSU_SRC" in text:
     text = text.replace("ifeq ($(LOCAL_GIT_EXISTS),0)", "ifeq (0,1)")
 
 kbuild.write_text(text)
 
-# Patch preinit_runner.mk so runner.c sees uapi/ headers from KSU_SRC
 runner_mk = drv_dir / "tools" / "code_generation" / "preinit_runner" / "preinit_runner.mk"
-if runner_mk.is_file():
-    rm_text = runner_mk.read_text()
-    if "-I$(KSU_SRC)" not in rm_text:
-        target_line = "\t-I$(KSU_SRC)/include \\"
-        replacement = "\t-I$(KSU_SRC)/include -I$(KSU_SRC) \\"
-        if target_line in rm_text:
-            rm_text = rm_text.replace(target_line, replacement, 1)
-        else:
-            rm_text = rm_text.replace(
-                "KSU_RUNNER_CFLAGS := ",
-                "KSU_RUNNER_CFLAGS := -I$(KSU_SRC) ",
-                1,
-            )
-    dep_line = "\t\t\t   $(KSU_SRC)/include/uapi/*.h) FORCE"
-    dep_replacement = "\t\t\t   $(KSU_SRC)/include/uapi/*.h $(KSU_SRC)/uapi/*.h) FORCE"
-    if dep_line in rm_text and "$(KSU_SRC)/uapi/*.h" not in rm_text:
-        rm_text = rm_text.replace(dep_line, dep_replacement, 1)
-    runner_mk.write_text(rm_text)
+if not runner_mk.is_file():
+    raise SystemExit(f"ERROR: missing {runner_mk}")
+
+rm_text = runner_mk.read_text()
+inc_needle = "$(KSU_SRC)/include"
+if inc_needle not in rm_text:
+    raise SystemExit(f"ERROR: {inc_needle} not found in {runner_mk}")
+
+if "-I$(KSU_SRC) " not in rm_text and not re.search(r'-I\$\(KSU_SRC\)(?:\s|\\|$)', rm_text):
+    rm_text, count = re.subn(
+        r'(\$\(KSU_SRC\)/include)([^\n]*)',
+        r'\1 -I$(KSU_SRC)\2',
+        rm_text,
+        count=1,
+    )
+    if count == 0:
+        raise SystemExit(f"ERROR: failed to inject -I$(KSU_SRC) into {runner_mk}")
+
+if "$(KSU_SRC)/uapi/*.h" not in rm_text:
+    rm_text, dep_count = re.subn(
+        r'(\$\(KSU_SRC\)/include/uapi/\*\.h)',
+        r'\1 $(KSU_SRC)/uapi/*.h',
+        rm_text,
+        count=1,
+    )
+    if dep_count == 0:
+        raise SystemExit(f"ERROR: failed to append $(KSU_SRC)/uapi/*.h dep in {runner_mk}")
+
+runner_mk.write_text(rm_text)
+print("[OK] Patched preinit_runner.mk with -I$(KSU_SRC) and uapi/*.h deps")
 PYEOF
+  grep -nE "KSU_RUNNER_CFLAGS|KSU_SRC" "$KSU_DRV_DIR/tools/code_generation/preinit_runner/preinit_runner.mk" | head -n 20
 fi
 
 if ! grep -q 'drivers/kernelsu/Kconfig' "$COMMON_DIR/drivers/Kconfig"; then
