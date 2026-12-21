@@ -50,8 +50,6 @@ if [ ! -d "$KERNEL_DIR/BakaSU/uapi" ]; then
   exit 1
 fi
 
-# Match BakaSU root layout (kernel/ + uapi/) inside common/drivers/kernelsu
-# to avoid cross-boundary Bazel sandbox symlinks and missing uapi headers.
 cp -a "$KERNEL_DIR/BakaSU/kernel" "$COMMON_DIR/drivers/kernelsu"
 cp -a "$KERNEL_DIR/BakaSU/uapi" "$COMMON_DIR/drivers/kernelsu/uapi"
 
@@ -73,11 +71,9 @@ kbuild = Path(os.environ["KBUILD_PATH"])
 drv_dir = Path(os.environ["KSU_DRV_DIR"])
 text = kbuild.read_text()
 
-# Point KSU_SRC / KSU_ROOT in-tree
 text = re.sub(r'(?m)^KSU_SRC\s*:=.*$', 'KSU_SRC := $(srctree)/$(src)', text)
 text = re.sub(r'(?m)^KSU_ROOT\s*:=.*$', 'KSU_ROOT := $(srctree)/$(src)', text)
 
-# Neutralize submodule checks and $(error ...) blocks
 lines = text.splitlines(keepends=True)
 filtered = []
 skip_depth = 0
@@ -98,7 +94,6 @@ for line in lines:
 
 text = "".join(filtered)
 
-# Ensure #include "uapi/..." resolves for both kernel objects and preinit runner builds
 inc_block = (
     'ccflags-y += -I$(srctree)/$(src) -I$(obj) -I$(srctree)/$(src)/uapi\n'
     'export KSU_UAPI_INC := -I$(srctree)/$(src) -I$(obj)\n'
@@ -108,27 +103,50 @@ if "KSU_UAPI_INC" not in text:
 
 kbuild.write_text(text)
 
-# Also pass uapi include paths into preinit build files if present
-for candidate in (drv_dir / "preinit" / "Makefile", drv_dir / "preinit" / "Kbuild"):
-    if candidate.is_file():
-        p_text = candidate.read_text()
-        add_flags = []
-        for flag in ("-I$(src)/..", "-I$(srctree)/$(src)/..", "-I$(KSU_UAPI_INC)"):
-            if flag not in p_text:
-                add_flags.append(flag)
-        if add_flags:
-            extra = " ".join(add_flags)
-            p_text = (
-                f"ccflags-y += {extra}\n"
-                f"KBUILD_CFLAGS += {extra}\n"
-                + p_text
-            )
-            p_text = re.sub(
-                r'(?m)^(\s*\$\((?:CC|HOSTCC|CLANG)\)\b[^\n]*)$',
-                r'\1 -I$(CURDIR)/.. -I$(src)/..',
-                p_text,
-            )
-            candidate.write_text(p_text)
+# Patch all Makefiles/Kbuilds/scripts under preinit so runner.c sees uapi/
+preinit_dir = drv_dir / "preinit"
+if preinit_dir.is_dir():
+    for path in preinit_dir.rglob("*"):
+        if not path.is_file():
+            continue
+        if path.name in ("Makefile", "Kbuild") or path.suffix == ".sh":
+            p_text = path.read_text(errors="ignore")
+            updated = p_text
+            if path.suffix == ".sh":
+                if "-I" not in updated and ("$CC" in updated or "clang" in updated or "gcc" in updated):
+                    updated = re.sub(
+                        r'(?m)^((?:CC|CLANG|HOSTCC|[^\n=]*CC)[^\n]*)$',
+                        r'\1 -I"$(dirname "$0")/../.." -I"$(dirname "$0")/.."',
+                        updated,
+                    )
+            else:
+                extra = "-I$(src)/../.. -I$(srctree)/$(src)/../.. -I$(CURDIR)/../.."
+                if extra not in updated:
+                    updated = (
+                        f"ccflags-y += {extra}\n"
+                        f"KBUILD_CFLAGS += {extra}\n"
+                        f"EXTRA_CFLAGS += {extra}\n"
+                        + updated
+                    )
+            if updated != p_text:
+                path.write_text(updated)
+
+# Guard missing ksu_cred in policy/allowlist.c if upstream snapshot omitted it
+allowlist = drv_dir / "policy" / "allowlist.c"
+if allowlist.is_file():
+    al_text = allowlist.read_text()
+    has_def = any(
+        re.search(r'\bksu_cred\b\s*=', p.read_text(errors="ignore"))
+        for p in drv_dir.rglob("*.c")
+        if p != allowlist
+    )
+    if "ksu_cred" in al_text and not has_def and "BAKASU_KSU_CRED_SHIM" not in al_text:
+        shim = (
+            "\n/* BAKASU_KSU_CRED_SHIM: fallback when upstream omits ksu_cred */\n"
+            "static const struct cred *ksu_cred __maybe_unused;\n"
+        )
+        al_text = re.sub(r'(?m)^(#include[^\n]*\n)(?!#include)', r'\1' + shim, al_text, count=1)
+        allowlist.write_text(al_text)
 PYEOF
 fi
 
