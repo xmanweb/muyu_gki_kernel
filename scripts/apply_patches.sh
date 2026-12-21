@@ -234,4 +234,3 @@ fi
 
 echo "=== Final muyu_defconfig.fragment ==="
 cat "$FRAGMENT"
-```[cite: 3]
