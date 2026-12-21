@@ -53,11 +53,15 @@ fi
 cp -a "$KERNEL_DIR/BakaSU/kernel" "$COMMON_DIR/drivers/kernelsu"
 cp -a "$KERNEL_DIR/BakaSU/uapi" "$COMMON_DIR/drivers/kernelsu/uapi"
 
+KSU_DRV_DIR="$COMMON_DIR/drivers/kernelsu"
+if [ -d "$KSU_DRV_DIR/preinit/runner" ] && [ ! -e "$KSU_DRV_DIR/preinit/runner/uapi" ]; then
+  cp -a "$KERNEL_DIR/BakaSU/uapi" "$KSU_DRV_DIR/preinit/runner/uapi"
+fi
+
 KSU_COUNT="$(git -C "$KERNEL_DIR/BakaSU" rev-list --count HEAD 2>/dev/null || echo 3600)"
 KSU_VER=$((30000 + KSU_COUNT))
 KSU_TAG="$(git -C "$KERNEL_DIR/BakaSU" describe --tags --abbrev=0 2>/dev/null || echo v4.0.0)"
 
-KSU_DRV_DIR="$COMMON_DIR/drivers/kernelsu"
 if [ -f "$KSU_DRV_DIR/Kbuild" ]; then
   sed -i "s/^KSU_VERSION_FALLBACK := .*/KSU_VERSION_FALLBACK := ${KSU_VER}/" "$KSU_DRV_DIR/Kbuild" || true
   sed -i "s/^KSU_VERSION_TAG_FALLBACK := .*/KSU_VERSION_TAG_FALLBACK := ${KSU_TAG}/" "$KSU_DRV_DIR/Kbuild" || true
@@ -94,16 +98,21 @@ for line in lines:
 
 text = "".join(filtered)
 
+text = re.sub(
+    r'(?m)^(\s*[^\n]*runner\.c[^\n]*)$',
+    r'\1 -I$(srctree)/$(src) -I$(srctree)/$(src)/include -I$(srctree)/$(src)/preinit/runner',
+    text,
+)
+
 inc_block = (
-    'ccflags-y += -I$(srctree)/$(src) -I$(obj) -I$(srctree)/$(src)/uapi\n'
-    'export KSU_UAPI_INC := -I$(srctree)/$(src) -I$(obj)\n'
+    'ccflags-y += -I$(srctree)/$(src) -I$(srctree)/$(src)/include -I$(obj) -I$(obj)/include -I$(srctree)/$(src)/uapi\n'
+    'export KSU_UAPI_INC := -I$(srctree)/$(src) -I$(srctree)/$(src)/include -I$(obj)\n'
 )
 if "KSU_UAPI_INC" not in text:
     text = inc_block + text
 
 kbuild.write_text(text)
 
-# Patch all Makefiles/Kbuilds/scripts under preinit so runner.c sees uapi/
 preinit_dir = drv_dir / "preinit"
 if preinit_dir.is_dir():
     for path in preinit_dir.rglob("*"):
@@ -116,11 +125,11 @@ if preinit_dir.is_dir():
                 if "-I" not in updated and ("$CC" in updated or "clang" in updated or "gcc" in updated):
                     updated = re.sub(
                         r'(?m)^((?:CC|CLANG|HOSTCC|[^\n=]*CC)[^\n]*)$',
-                        r'\1 -I"$(dirname "$0")/../.." -I"$(dirname "$0")/.."',
+                        r'\1 -I"$(dirname "$0")/../.." -I"$(dirname "$0")/../../include" -I"$(dirname "$0")/.."',
                         updated,
                     )
             else:
-                extra = "-I$(src)/../.. -I$(srctree)/$(src)/../.. -I$(CURDIR)/../.."
+                extra = "-I$(src)/../.. -I$(src)/../../include -I$(srctree)/$(src)/../.. -I$(srctree)/$(src)/../../include -I$(CURDIR)/../.."
                 if extra not in updated:
                     updated = (
                         f"ccflags-y += {extra}\n"
@@ -130,23 +139,6 @@ if preinit_dir.is_dir():
                     )
             if updated != p_text:
                 path.write_text(updated)
-
-# Guard missing ksu_cred in policy/allowlist.c if upstream snapshot omitted it
-allowlist = drv_dir / "policy" / "allowlist.c"
-if allowlist.is_file():
-    al_text = allowlist.read_text()
-    has_def = any(
-        re.search(r'\bksu_cred\b\s*=', p.read_text(errors="ignore"))
-        for p in drv_dir.rglob("*.c")
-        if p != allowlist
-    )
-    if "ksu_cred" in al_text and not has_def and "BAKASU_KSU_CRED_SHIM" not in al_text:
-        shim = (
-            "\n/* BAKASU_KSU_CRED_SHIM: fallback when upstream omits ksu_cred */\n"
-            "static const struct cred *ksu_cred __maybe_unused;\n"
-        )
-        al_text = re.sub(r'(?m)^(#include[^\n]*\n)(?!#include)', r'\1' + shim, al_text, count=1)
-        allowlist.write_text(al_text)
 PYEOF
 fi
 
