@@ -58,23 +58,26 @@ cp -a "$KERNEL_DIR/BakaSU/uapi" "$COMMON_DIR/drivers/kernelsu/uapi"
 KSU_COUNT="$(git -C "$KERNEL_DIR/BakaSU" rev-list --count HEAD 2>/dev/null || echo 3600)"
 KSU_VER=$((30000 + KSU_COUNT))
 KSU_TAG="$(git -C "$KERNEL_DIR/BakaSU" describe --tags --abbrev=0 2>/dev/null || echo v4.0.0)"
-if [ -f "$COMMON_DIR/drivers/kernelsu/Kbuild" ]; then
-  sed -i "s/^KSU_VERSION_FALLBACK := .*/KSU_VERSION_FALLBACK := ${KSU_VER}/" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
-  sed -i "s/^KSU_VERSION_TAG_FALLBACK := .*/KSU_VERSION_TAG_FALLBACK := ${KSU_TAG}/" "$COMMON_DIR/drivers/kernelsu/Kbuild" || true
 
-  KBUILD_PATH="$COMMON_DIR/drivers/kernelsu/Kbuild" python3 - <<'PYEOF'
+KSU_DRV_DIR="$COMMON_DIR/drivers/kernelsu"
+if [ -f "$KSU_DRV_DIR/Kbuild" ]; then
+  sed -i "s/^KSU_VERSION_FALLBACK := .*/KSU_VERSION_FALLBACK := ${KSU_VER}/" "$KSU_DRV_DIR/Kbuild" || true
+  sed -i "s/^KSU_VERSION_TAG_FALLBACK := .*/KSU_VERSION_TAG_FALLBACK := ${KSU_TAG}/" "$KSU_DRV_DIR/Kbuild" || true
+
+  KBUILD_PATH="$KSU_DRV_DIR/Kbuild" KSU_DRV_DIR="$KSU_DRV_DIR" python3 - <<'PYEOF'
 import os
 from pathlib import Path
 import re
 
 kbuild = Path(os.environ["KBUILD_PATH"])
+drv_dir = Path(os.environ["KSU_DRV_DIR"])
 text = kbuild.read_text()
 
-# Point KSU_SRC and KSU_ROOT in-tree
+# Point KSU_SRC / KSU_ROOT in-tree
 text = re.sub(r'(?m)^KSU_SRC\s*:=.*$', 'KSU_SRC := $(srctree)/$(src)', text)
 text = re.sub(r'(?m)^KSU_ROOT\s*:=.*$', 'KSU_ROOT := $(srctree)/$(src)', text)
 
-# Remove submodule/error blocks so copied Kleaf builds are not aborted
+# Neutralize submodule checks and $(error ...) blocks
 lines = text.splitlines(keepends=True)
 filtered = []
 skip_depth = 0
@@ -84,7 +87,7 @@ for line in lines:
         if skip_depth <= 0:
             skip_depth = 0
         continue
-    if re.search(r'\$\(error\b[^\n]*(?:submodule|BakaSU|git)', line, re.I):
+    if re.search(r'\$\((?:error|warning|info)\b[^\n]*(?:submodule|BakaSU|KSU_SRC)', line, re.I):
         skip_depth = line.count("(") - line.count(")")
         if skip_depth < 0:
             skip_depth = 0
@@ -95,15 +98,37 @@ for line in lines:
 
 text = "".join(filtered)
 
-# Ensure #include "uapi/..." resolves from drivers/kernelsu in both srctree and objtree
-for flag in (
-    'ccflags-y += -I$(srctree)/$(src)',
-    'ccflags-y += -I$(obj)',
-):
-    if flag not in text:
-        text = flag + "\n" + text
+# Ensure #include "uapi/..." resolves for both kernel objects and preinit runner builds
+inc_block = (
+    'ccflags-y += -I$(srctree)/$(src) -I$(obj) -I$(srctree)/$(src)/uapi\n'
+    'export KSU_UAPI_INC := -I$(srctree)/$(src) -I$(obj)\n'
+)
+if "KSU_UAPI_INC" not in text:
+    text = inc_block + text
 
 kbuild.write_text(text)
+
+# Also pass uapi include paths into preinit build files if present
+for candidate in (drv_dir / "preinit" / "Makefile", drv_dir / "preinit" / "Kbuild"):
+    if candidate.is_file():
+        p_text = candidate.read_text()
+        add_flags = []
+        for flag in ("-I$(src)/..", "-I$(srctree)/$(src)/..", "-I$(KSU_UAPI_INC)"):
+            if flag not in p_text:
+                add_flags.append(flag)
+        if add_flags:
+            extra = " ".join(add_flags)
+            p_text = (
+                f"ccflags-y += {extra}\n"
+                f"KBUILD_CFLAGS += {extra}\n"
+                + p_text
+            )
+            p_text = re.sub(
+                r'(?m)^(\s*\$\((?:CC|HOSTCC|CLANG)\)\b[^\n]*)$',
+                r'\1 -I$(CURDIR)/.. -I$(src)/..',
+                p_text,
+            )
+            candidate.write_text(p_text)
 PYEOF
 fi
 
