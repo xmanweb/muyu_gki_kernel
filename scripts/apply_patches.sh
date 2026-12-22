@@ -249,13 +249,13 @@ if [ -f "$KERNEL_DIR/build/kernel/kleaf/impl/stamp.bzl" ]; then
   sed -i 's/-maybe-dirty//g' "$KERNEL_DIR/build/kernel/kleaf/impl/stamp.bzl"
 fi
 
+TARGET_EPOCH=1751537161
+TARGET_DATE="Thu Jul  3 11:06:01 UTC 2025"
+
 if [ -f "$COMMON_DIR/build.config.gki.aarch64" ]; then
-  COMMIT_EPOCH="$(git -C "$COMMON_DIR" log -1 --format=%ct 2>/dev/null || date +%s)"
-  COMMIT_DATE="$(TZ=UTC date -d "@${COMMIT_EPOCH}" '+%a %b %e %H:%M:%S UTC %Y' 2>/dev/null || date -u)"
-  if ! grep -q 'KBUILD_BUILD_TIMESTAMP' "$COMMON_DIR/build.config.gki.aarch64"; then
-    printf '\nexport SOURCE_DATE_EPOCH=%q\nexport KBUILD_BUILD_TIMESTAMP=%q\n' \
-      "$COMMIT_EPOCH" "$COMMIT_DATE" >> "$COMMON_DIR/build.config.gki.aarch64"
-  fi
+  sed -i '/^export SOURCE_DATE_EPOCH=/d;/^export KBUILD_BUILD_TIMESTAMP=/d' "$COMMON_DIR/build.config.gki.aarch64"
+  printf '\nexport SOURCE_DATE_EPOCH=%q\nexport KBUILD_BUILD_TIMESTAMP=%q\n' \
+    "$TARGET_EPOCH" "$TARGET_DATE" >> "$COMMON_DIR/build.config.gki.aarch64"
 fi
 
 echo "=== Final muyu_defconfig.fragment ==="
