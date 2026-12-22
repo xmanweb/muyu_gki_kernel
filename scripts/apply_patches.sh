@@ -38,13 +38,12 @@ echo "=== 1. Integrate BakaSU ==="
 rm -rf "$KERNEL_DIR/BakaSU" "$COMMON_DIR/drivers/kernelsu"
 [ -L "$COMMON_DIR/drivers/kernelsu" ] && rm -f "$COMMON_DIR/drivers/kernelsu"
 
-# 2. 用带重试的浅克隆拉最新 main（或指定 BAKASU_REF）
-if [ -n "${BAKASU_REF:-}" ]; then
-  retry git clone --depth=1 -b "$BAKASU_REF" "$BAKASU_REPO" "$KERNEL_DIR/BakaSU"
-else
-  retry git clone --depth=1 -b main "$BAKASU_REPO" "$KERNEL_DIR/BakaSU"
-fi
-git -C "$KERNEL_DIR/BakaSU" rev-parse --short HEAD
+BAKASU_REF="${BAKASU_REF:-main}"
+retry git clone -b "$BAKASU_REF" "$BAKASU_REPO" "$KERNEL_DIR/BakaSU"
+git -C "$KERNEL_DIR/BakaSU" rev-parse HEAD
+git -C "$KERNEL_DIR/BakaSU" log -1 --oneline --decorate
+grep -nE "VERSION|CODE|174f3348|30701|353" "$COMMON_DIR/drivers/kernelsu/Kbuild" | head -n 40
+
 
 # 3. 实体拷贝（不用 symlink），再跑你已有的 Kbuild + preinit_runner.mk 注入与断言
 cp -a "$KERNEL_DIR/BakaSU/kernel" "$COMMON_DIR/drivers/kernelsu"
