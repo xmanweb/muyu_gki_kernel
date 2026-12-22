@@ -38,16 +38,18 @@ echo "=== 1. Integrate BakaSU ==="
 rm -rf "$KERNEL_DIR/BakaSU" "$COMMON_DIR/drivers/kernelsu"
 [ -L "$COMMON_DIR/drivers/kernelsu" ] && rm -f "$COMMON_DIR/drivers/kernelsu"
 
+# 2. 完整克隆最新 BakaSU
 BAKASU_REF="${BAKASU_REF:-main}"
 retry git clone -b "$BAKASU_REF" "$BAKASU_REPO" "$KERNEL_DIR/BakaSU"
 git -C "$KERNEL_DIR/BakaSU" rev-parse HEAD
 git -C "$KERNEL_DIR/BakaSU" log -1 --oneline --decorate
-grep -nE "VERSION|CODE|174f3348|30701|353" "$COMMON_DIR/drivers/kernelsu/Kbuild" | head -n 40
 
+# 3. 先实体拷贝（不用 symlink），再查 Kbuild 并跑注入与断言
+KSU_DRV_DIR="$COMMON_DIR/drivers/kernelsu"
+cp -a "$KERNEL_DIR/BakaSU/kernel" "$KSU_DRV_DIR"
+cp -a "$KERNEL_DIR/BakaSU/uapi" "$KSU_DRV_DIR/uapi"
 
-# 3. 实体拷贝（不用 symlink），再跑你已有的 Kbuild + preinit_runner.mk 注入与断言
-cp -a "$KERNEL_DIR/BakaSU/kernel" "$COMMON_DIR/drivers/kernelsu"
-cp -a "$KERNEL_DIR/BakaSU/uapi" "$COMMON_DIR/drivers/kernelsu/uapi"
+grep -nE "VERSION|CODE|174f3348|30701|353" "$KSU_DRV_DIR/Kbuild" | head -n 40 || true
 
 KSU_DRV_DIR="$COMMON_DIR/drivers/kernelsu"
 if [ -f "$KSU_DRV_DIR/Kbuild" ]; then
