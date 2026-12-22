@@ -38,11 +38,15 @@ echo "=== 1. Integrate BakaSU ==="
 rm -rf "$KERNEL_DIR/BakaSU" "$COMMON_DIR/drivers/kernelsu"
 [ -L "$COMMON_DIR/drivers/kernelsu" ] && rm -f "$COMMON_DIR/drivers/kernelsu"
 
-# 2. 完整克隆最新 BakaSU
+# 2. 完整克隆最新 BakaSU（保留原版完整克隆逻辑，不改浅克隆）
 BAKASU_REF="${BAKASU_REF:-main}"
 retry git clone -b "$BAKASU_REF" "$BAKASU_REPO" "$KERNEL_DIR/BakaSU"
 git -C "$KERNEL_DIR/BakaSU" rev-parse HEAD
 git -C "$KERNEL_DIR/BakaSU" log -1 --oneline --decorate
+
+KSU_COUNT=$(git -C "$KERNEL_DIR/BakaSU" rev-list --count HEAD)
+KSU_SHA_SHORT=$(git -C "$KERNEL_DIR/BakaSU" rev-parse --short=8 HEAD)
+echo "BakaSU commit count=$KSU_COUNT sha=$KSU_SHA_SHORT"
 
 # 3. 先实体拷贝（不用 symlink），再查 Kbuild 并跑注入与断言
 KSU_DRV_DIR="$COMMON_DIR/drivers/kernelsu"
@@ -51,15 +55,16 @@ cp -a "$KERNEL_DIR/BakaSU/uapi" "$KSU_DRV_DIR/uapi"
 
 grep -nE "VERSION|CODE|174f3348|30701|353" "$KSU_DRV_DIR/Kbuild" | head -n 40 || true
 
-KSU_DRV_DIR="$COMMON_DIR/drivers/kernelsu"
 if [ -f "$KSU_DRV_DIR/Kbuild" ]; then
-  KBUILD_PATH="$KSU_DRV_DIR/Kbuild" KSU_DRV_DIR="$KSU_DRV_DIR" python3 - <<'PYEOF'
+  KBUILD_PATH="$KSU_DRV_DIR/Kbuild" KSU_DRV_DIR="$KSU_DRV_DIR" KSU_COUNT="$KSU_COUNT" KSU_SHA_SHORT="$KSU_SHA_SHORT" python3 - <<'PYEOF'
 import os
 from pathlib import Path
 import re
 
 kbuild = Path(os.environ["KBUILD_PATH"])
 drv_dir = Path(os.environ["KSU_DRV_DIR"])
+ksu_count = os.environ["KSU_COUNT"]
+ksu_sha_short = os.environ["KSU_SHA_SHORT"]
 text = kbuild.read_text()
 
 for flag in (
@@ -71,6 +76,22 @@ for flag in (
 
 if "LOCAL_GIT_EXISTS" in text and "KSU_SRC" in text:
     text = text.replace("ifeq ($(LOCAL_GIT_EXISTS),0)", "ifeq (0,1)")
+
+# 防止 Kleaf/Bazel 沙箱里 $(shell cd $(KSU_SRC); $(GIT_BIN) rev-list --count HEAD) 拿不到完整计数
+text, count_subs = re.subn(
+    r'KSU_LOCAL_VERSION\s*:=\s*\$\(shell[^\n]+\)',
+    f'KSU_LOCAL_VERSION := {ksu_count}',
+    text,
+)
+if count_subs == 0:
+    raise SystemExit("ERROR: KSU_LOCAL_VERSION shell line not found in Kbuild")
+
+# 若 Kbuild 存在 KSU_COMMIT_SHA 的 shell 推导，同步注入短哈希；不存在则保持原样
+text = re.sub(
+    r'KSU_COMMIT_SHA\s*:=\s*\$\(shell[^\n]+\)',
+    f'KSU_COMMIT_SHA := {ksu_sha_short}',
+    text,
+)
 
 kbuild.write_text(text)
 
@@ -104,7 +125,7 @@ if "$(KSU_SRC)/uapi/*.h" not in rm_text:
         raise SystemExit(f"ERROR: failed to append $(KSU_SRC)/uapi/*.h dep in {runner_mk}")
 
 runner_mk.write_text(rm_text)
-print("[OK] Patched preinit_runner.mk with -I$(KSU_SRC) and uapi/*.h deps")
+print(f"[OK] Patched Kbuild (KSU_LOCAL_VERSION={ksu_count}) and preinit_runner.mk with -I$(KSU_SRC) and uapi/*.h deps")
 PYEOF
   grep -nE "KSU_RUNNER_CFLAGS|KSU_SRC" "$KSU_DRV_DIR/tools/code_generation/preinit_runner/preinit_runner.mk" | head -n 20
 fi
@@ -116,6 +137,7 @@ if ! grep -q 'CONFIG_KSU' "$COMMON_DIR/drivers/Makefile"; then
   echo 'obj-$(CONFIG_KSU) += kernelsu/' >> "$COMMON_DIR/drivers/Makefile"
 fi
 echo "CONFIG_KSU=y" >> "$FRAGMENT"
+
 
 if [ "$ENABLE_SUSFS" = "true" ]; then
   echo "=== 2. Apply SUSFS (gki-android14-6.1) ==="
